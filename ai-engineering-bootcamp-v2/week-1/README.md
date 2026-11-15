@@ -215,11 +215,57 @@ Every evidence phrase stays whole at both sizes, so no row is reported as split.
 - **Chunk size:** Summary scores can hide what matters, since 400/50 wins on MRR while losing the exact-ID row, so compare per question.
 - **WB-9 decision:** A refusal proves nothing about an instruction the model never saw, so check what was in the context before crediting the prompt.
 
+## Week 3 — Agent (Google ADK)
+
+**The job:** when an employee asks a Northwind policy question, the agent searches the docs with Week 2's retrieval, once per part of the question and again with a reworded query if a search misses, then answers with chunk citations, says which part the docs don't cover, or refuses.
+
+**Why an agent:** This is an agent because how many searches it runs, and what for, depends on what each search returns; for one-part questions Week 2's fixed pipeline is still the cheaper choice.
+
+One Google ADK agent (`northwind_agent/`, ADK 2.14.1) with one real tool: `search_docs(query, document_id=None)`, which wraps `rag.retrieve` (top 5) over the same Pinecone namespace. The model is `AGENT_MODEL` (default `gemini-3.5-flash-lite`), with thinking level medium and thought summaries on.
+
+### Run it
+
+```bash
+# .env also needs GOOGLE_API_KEY; AGENT_MODEL is optional
+python check_gemini.py                                   # one tiny Gemini call: key and model
+python run_agent.py "How many remote days are allowed?"  # Think / Act / Observe in the terminal
+uvicorn main:app --host 127.0.0.1 --port 8000            # serves POST /agent
+streamlit run agent_page.py                              # the agent's page, in a second terminal
+python test_agent.py                                     # agent tests, no model calls
+```
+
+`POST /agent` takes `{"task": "..."}` (up to 1,000 characters) and returns `answer`, `refused`, `citations`, `steps`, `model_calls`, `tool_calls`, `tokens`, `embedding_tokens`, `latency_ms`, `stop_reason` and `model`:
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/agent \
+  -H "Content-Type: application/json" \
+  -d '{"task": "What is the WB-9 payload limit, and how much does it cost?"}'
+```
+
+### Guards, all in code
+
+- **Bounds:** at most 8 model calls (ADK's `max_llm_calls`) and 60 seconds per run. Hitting either returns the fixed refusal, with `stop_reason` `step_limit` or `timeout`, never a partial answer.
+- **Search budget:** 4 searches per run; the 5th call gets an error result telling the model to answer with what it has or refuse.
+- **The tool never raises:** a bad `document_id` (only the 6 Northwind IDs pass), a bad query or a failed search comes back as an error result the model can read, with no stack trace and no secrets. Result text is capped at 800 characters inside `<retrieved_content>` tags that a chunk can't close.
+- **Citation check after every run:** each cited chunk must be one this run's searches returned, and a real answer must cite at least one. Otherwise the refusal replaces the answer (`stop_reason` `citation_check_failed`), and the trace keeps the model's own text.
+- **Trace:** think, act, observe and answer steps built from ADK's events, plus model calls, tool calls, tokens, embedding tokens, latency and `stop_reason`. The same steps feed the terminal, `POST /agent` and the page. Full run logs, raw ADK events included, go to `runs/`, which is git-ignored because they quote the documents.
+
+### Proof runs
+
+`run_agent.py` on 2026-11-15, with `gemini-3.5-flash-lite`:
+
+| Task | Searches | Model calls | Result |
+|---|---|---|---|
+| Lost laptop on an 80-mile trip: how fast to report it, and what mileage rate? | 2, in parallel | 2 | Within one hour [doc3_security#3]; 45p per mile over 50 miles [doc2_expenses#2] |
+| How many remote days are allowed? | 1 | 2 | Up to three days a week [doc1_handbook#4], plus the hybrid rule [doc1_handbook#5] |
+| What is the WB-9 payload limit, and how much does it cost? | 4: the cost reworded twice | 4 | 25 kg [doc4_product#1]; says the documents don't give the cost |
+| What is the parental leave policy? | 4, all misses | 5 | The exact refusal |
+
 ## Project layout
 
 ```
 week-1/
-├── main.py              # Full system (stages 1–5 combined), extended with RAG in Week 2
+├── main.py              # Full system (stages 1–5 combined), RAG in Week 2, POST /agent in Week 3
 ├── rag.py               # Week 2: chunking, embeddings, Pinecone, grounding prompt and checks
 ├── create_index.py      # Week 2: one-time Pinecone index setup
 ├── ingest_folder.py     # Week 2: POST every .txt file in a folder to /ingest
@@ -230,6 +276,11 @@ week-1/
 ├── chunk_experiment.py  # Week 2: compares chunk sizes on retrieval only
 ├── rag_page.py          # Week 2: Streamlit Ingest / Retrieve / Ask page
 ├── test_rag.py          # Week 2: RAG smoke tests on a throwaway namespace
+├── northwind_agent/     # Week 3: the ADK agent (agent.py), search_docs (tools.py), run_agent (runner.py)
+├── run_agent.py         # Week 3: run the agent from the terminal; saves each run to runs/
+├── agent_page.py        # Week 3: Streamlit page for POST /agent
+├── check_gemini.py      # Week 3: one tiny Gemini call to check the key and model
+├── test_agent.py        # Week 3: agent tests, no model calls
 ├── serve_stage1.py … serve_stage5.py
 ├── demo_page.py         # Streamlit test UI
 ├── test_all_stages.py   # Automated stage smoke tests

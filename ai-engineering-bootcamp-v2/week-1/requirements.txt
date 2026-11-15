@@ -1,4 +1,5 @@
 fastapi[standard]
+google-adk==2.14.1
 httpx
 openai>=3,<4
 pinecone>=10,<11

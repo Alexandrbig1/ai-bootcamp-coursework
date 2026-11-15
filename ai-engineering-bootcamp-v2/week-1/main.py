@@ -2,19 +2,24 @@
 
 Week 2 grounds /ask in ingested documents (RAG) and adds /ingest, /debug/retrieve and /health;
 chunking, embeddings, Pinecone and the grounding prompt live in rag.py.
+
+Week 3 adds POST /agent: a Google ADK agent (northwind_agent/) that searches with the same
+retrieval, deciding for itself what to search for and when it has enough to answer.
 """
 
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Response
+from google.genai import errors as genai_errors
 from openai import OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
 import rag
+from northwind_agent.runner import run_agent
 
 # Load .env from this folder so the key is found regardless of shell working directory.
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
@@ -387,3 +392,48 @@ def health(response: Response) -> HealthResponse:
     return HealthResponse(
         status="ok", index=rag.INDEX_NAME, namespace=rag.NAMESPACE, vector_count=count
     )
+
+
+# Week 3 — the agent: the same retrieval, but the model decides what to search and when to stop.
+class AgentRequest(BaseModel):
+    """One task for the agent, capped like a question to /ask."""
+
+    task: str = Field(max_length=MAX_QUESTION_CHARS)
+
+
+class AgentResponse(BaseModel):
+    """The checked answer, the Think / Act / Observe steps behind it, and what the run cost."""
+
+    answer: str
+    refused: bool
+    citations: list[str]
+    steps: list[dict[str, Any]]  # numbered think / act / observe / answer steps, in order
+    model_calls: int
+    tool_calls: int
+    tokens: dict[str, int]  # input, thinking, output and total, over the run's model calls
+    embedding_tokens: int
+    latency_ms: int
+    stop_reason: str  # final_answer, citation_check_failed, step_limit or timeout
+    model: str
+
+
+@app.post("/agent")
+def agent(body: AgentRequest) -> AgentResponse:
+    """
+    Run the agent on one task: at most 8 model calls, 4 searches and 60 seconds, and an answer
+    must cite chunks its own searches returned, or the refusal replaces it. A plain `def`, so
+    FastAPI runs it in a worker thread, where run_agent can start its own event loop.
+    """
+
+    if not body.task.strip():
+        raise HTTPException(status_code=400, detail="task is empty or whitespace-only")
+    try:
+        run = run_agent(body.task.strip())
+    # Gemini refused the call: pass a 429 through, so the caller knows to wait and retry.
+    except genai_errors.APIError as exc:
+        raise HTTPException(
+            status_code=429 if exc.code == 429 else 502,
+            detail=f"Gemini API error {exc.code} {exc.status}: {exc.message}",
+        ) from exc
+    # Only the fields above: the run's raw ADK events stay in run logs, out of the response.
+    return AgentResponse.model_validate(run)
