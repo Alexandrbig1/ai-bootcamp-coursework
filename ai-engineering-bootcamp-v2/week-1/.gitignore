@@ -11,9 +11,9 @@ venv/
 .venv/
 env/
 
-# Local only: course spec and sample corpus (not ours to publish)
-/ASSIGNMENT-2.md
-/ASSIGNMENT-3.md
+# Local only: course spec, kickoff notes and sample corpus (not ours to publish)
+/ASSIGNMENT-*.md
+/KICKOFF-*.md
 /data/
 
 # Local only: golden-set eval runs
