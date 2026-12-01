@@ -5,19 +5,31 @@ chunking, embeddings, Pinecone and the grounding prompt live in rag.py.
 
 Week 3 adds POST /agent: a Google ADK agent (northwind_agent/) that searches with the same
 retrieval, deciding for itself what to search for and when it has enough to answer.
+
+Week 4 gives /ask durable memory per user. With a user_id, the user's stored facts shape the
+answer's tone and format, and after the answer a write gate decides what to remember
+(memory_store.py, memory_gate.py). GET and DELETE /memory show and forget facts, and /health
+reports the store. Without a user_id, /ask works exactly as before.
 """
 
 import time
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi.concurrency import run_in_threadpool
 from google.genai import errors as genai_errors
 from openai import OpenAI
 from pydantic import BaseModel, Field, ValidationError
 
+import memory_gate
+import memory_store
 import rag
 from northwind_agent.runner import run_agent
 
@@ -25,12 +37,35 @@ from northwind_agent.runner import run_agent
 _ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(_ENV_PATH)
 
+
+def error_kind(exc: Exception) -> str:
+    """What to log about a failure: StoreUnavailable already names only the kind; else the type."""
+
+    return str(exc) if isinstance(exc, memory_store.StoreUnavailable) else type(exc).__name__
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Week 4 — create the memory table at startup, best effort. If Postgres is down or unset,
+    log it and start anyway: the next store call that gets through creates the table."""
+
+    try:
+        await run_in_threadpool(memory_store.ensure_schema)  # blocking I/O, off the event loop
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        memory_gate.log_event("memory_store_startup", status="down", error=error_kind(exc))
+    yield
+
+
 # Reuse one client so TLS handshakes are not repeated on every request.
-app = FastAPI()
+app = FastAPI(lifespan=lifespan)
 client = OpenAI()  # Reads OPENAI_API_KEY from the environment; never hardcode keys.
 
 # Stage 4 default — cheap model so a public URL can't run up the bill; swap at request time.
 DEFAULT_MODEL = "gpt-4o-mini"
+
+# Week 4 — the write gate's extraction call: the same client and the default model, so changing
+# DEFAULT_MODEL moves both calls. 15 s timeout, at most 1 retry. Tests swap in a fake.
+memory_extractor = memory_gate.openai_extractor(client, DEFAULT_MODEL)
 
 # Stage 5 — per-1K-token input/output USD (derived from OpenAI list prices).
 # Doubles as the allowlist: /ask rejects any model that is not priced here.
@@ -65,6 +100,10 @@ class AskRequest(BaseModel):
     # Week 2 — retrieval knobs: how many chunks to fetch, optionally from one document only.
     top_k: int = Field(default=5, ge=1, le=10)
     document_id: str | None = Field(default=None, pattern=SLUG_PATTERN, max_length=100)
+    # Week 4 — memory. Both IDs come from the client (there's no login). Without a user_id no
+    # memory is read or written; a missing session_id is made by the server and returned.
+    user_id: str | None = Field(default=None, pattern=memory_store.ID_PATTERN)
+    session_id: str | None = Field(default=None, pattern=memory_store.ID_PATTERN)
 
 
 class RetrievedRef(BaseModel):
@@ -73,6 +112,35 @@ class RetrievedRef(BaseModel):
     chunk_id: str
     document_id: str
     score: float
+
+
+class UsedFact(BaseModel):
+    """A stored fact that went into this answer's prompt."""
+
+    key: str
+    value: str
+
+
+class MemoryWrite(BaseModel):
+    """One write the extraction call proposed, and what the gate decided about it."""
+
+    key: str
+    value: str
+    decision: str  # "accepted" or "rejected"
+    reason: str
+    saved: bool
+
+
+class MemoryReport(BaseModel):
+    """Week 4 — what memory did on this turn: facts used, writes decided, the store's status."""
+
+    user_id: str
+    session_id: str  # the server makes one when the request has none
+    store: str  # "ok", or "down" when the read failed, and then the answer used no memory
+    used: list[UsedFact]
+    extraction: str  # "ok", "failed", or "skipped" when the store is down
+    writes: list[MemoryWrite]
+    note: str | None = None  # what went wrong, in plain words, when something did
 
 
 class AskResponse(BaseModel):
@@ -86,6 +154,8 @@ class AskResponse(BaseModel):
     # Week 2 — what the model was shown, and the question's embedding tokens.
     retrieved: list[RetrievedRef]
     embedding_tokens: int
+    # Week 4 — only with a user_id; its extraction call counts in tokens_used and cost_usd.
+    memory: MemoryReport | None = None
 
 
 def compute_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
@@ -177,9 +247,119 @@ def enforce_grounding(answer: Answer, retrieved_ids: set[str]) -> Answer:
     return answer
 
 
-@app.post("/ask")
+# Week 4 — memory around one /ask turn: read before the answer, gate after it.
+STORE_DOWN_NOTE = (
+    "The memory store is unavailable: answered without memory, and nothing was remembered."
+)
+EXTRACTION_FAILED_NOTE = "Memory extraction failed: nothing new was remembered this turn."
+WRITE_VALUE_CHARS = 120  # a rejected value can be anything: show only its start, on one line
+
+
+@dataclass
+class MemoryTurn:
+    """One turn's memory: who asked, in which session, and what the store returned."""
+
+    user_id: str
+    session_id: str
+    store_ok: bool
+    facts: list[memory_store.Fact]
+
+    def prompt_facts(self) -> list[tuple[str, str]]:
+        """The (key, value) pairs that go into the answer's system prompt."""
+
+        return [(fact.key, fact.value) for fact in self.facts]
+
+
+def new_session_id() -> str:
+    """A fresh session ID that matches memory_store.ID_PATTERN."""
+
+    return f"s-{uuid.uuid4().hex[:12]}"
+
+
+def start_memory(body: AskRequest) -> MemoryTurn | None:
+    """Read the user's facts before the answer: None without a user_id. If the store is down,
+    an empty turn with store_ok=False, never an error for the caller."""
+
+    if body.user_id is None:
+        return None
+    session_id = body.session_id or new_session_id()
+    try:
+        facts = memory_store.get_memory(body.user_id)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        memory_gate.log_event(
+            "memory_read_failed",
+            user_id=body.user_id,
+            session_id=session_id,
+            error=error_kind(exc),
+        )
+        return MemoryTurn(body.user_id, session_id, store_ok=False, facts=[])
+    return MemoryTurn(body.user_id, session_id, store_ok=True, facts=facts)
+
+
+def gate_turn(turn: MemoryTurn, question: str, extraction: Usage) -> tuple[str, list[MemoryWrite]]:
+    """Run the write gate on the user's message, adding the extraction call's usage. Returns the
+    extraction status ("ok" or "failed") and every write decision. Never raises."""
+
+    try:
+        result = memory_gate.run_gate(
+            turn.user_id, turn.session_id, question, dict(turn.prompt_facts()), memory_extractor
+        )
+    except Exception as exc:  # pylint: disable=broad-exception-caught  # run_gate shouldn't raise
+        memory_gate.log_event(
+            "memory_gate_error",
+            user_id=turn.user_id,
+            session_id=turn.session_id,
+            error=error_kind(exc),
+        )
+        return "failed", []
+    extraction.add(result.usage)
+    writes = [
+        MemoryWrite(
+            key=memory_gate.safe_key(decision.write.key),
+            value=" ".join(decision.write.value.split())[:WRITE_VALUE_CHARS],
+            decision="accepted" if decision.accepted else "rejected",
+            reason=decision.reason,
+            saved=decision.saved,
+        )
+        for decision in result.decisions
+    ]
+    return ("ok" if result.status == "ok" else "failed"), writes
+
+
+def finish_memory(turn: MemoryTurn | None, question: str) -> tuple[MemoryReport | None, Usage]:
+    """After a good answer (a refusal counts): run the gate and report what memory did. Returns
+    the report (None without a user_id) and the extraction call's usage."""
+
+    extraction = Usage()
+    if turn is None:
+        return None, extraction
+    if turn.store_ok:
+        status, writes = gate_turn(turn, question, extraction)
+    else:
+        status, writes = "skipped", []  # nothing could be saved, so don't pay for extraction
+    notes = {"skipped": STORE_DOWN_NOTE, "failed": EXTRACTION_FAILED_NOTE}
+    report = MemoryReport(
+        user_id=turn.user_id,
+        session_id=turn.session_id,
+        store="ok" if turn.store_ok else "down",
+        used=[UsedFact(key=key, value=value) for key, value in turn.prompt_facts()],
+        extraction=status,
+        writes=writes,
+        note=notes.get(status),
+    )
+    return report, extraction
+
+
+def extraction_cost_usd(extraction: Usage) -> float:
+    """The extraction call's cost: it always runs on DEFAULT_MODEL, whatever answered."""
+
+    return compute_cost_usd(DEFAULT_MODEL, extraction.prompt, extraction.completion)
+
+
+@app.post("/ask", response_model_exclude_none=True)
 def ask(body: AskRequest) -> AskResponse:
-    """Answer one question from the ingested docs: retrieval, grounding, guardrails, cost."""
+    """Answer one question from the ingested docs: retrieval, grounding, guardrails, cost.
+    Week 4: with a user_id, stored facts shape the answer and a write gate runs after it."""
 
     model = body.model or DEFAULT_MODEL
     # Wallet guard: reject unpriced models before any tokens are spent.
@@ -194,6 +374,7 @@ def ask(body: AskRequest) -> AskResponse:
 
     # Week 2 — one timer for the whole request: embed, retrieve, generate, retries included.
     start = time.perf_counter()
+    turn = start_memory(body)  # Week 4 — read before the answer; None without a user_id
     matches, embedding_tokens = rag.retrieve(
         body.question, top_k=body.top_k, document_id=body.document_id
     )
@@ -205,6 +386,7 @@ def ask(body: AskRequest) -> AskResponse:
 
     # Nothing to ground on (empty namespace, or no such document): refuse without the model.
     if not matches:
+        memory, extraction = finish_memory(turn, body.question)
         return AskResponse(
             answer=Answer(
                 answer=rag.REFUSAL_TEXT,
@@ -213,17 +395,19 @@ def ask(body: AskRequest) -> AskResponse:
                 citations=[],
                 refused=True,
             ),
-            tokens_used=0,
+            tokens_used=extraction.total,
             model=model,
             latency_ms=int((time.perf_counter() - start) * 1000),
-            cost_usd=round(embedding_cost, 8),
+            cost_usd=round(embedding_cost + extraction_cost_usd(extraction), 8),
             retrieved=[],
             embedding_tokens=embedding_tokens,
+            memory=memory,
         )
 
-    messages = rag.grounding_messages(body.question, matches)
+    messages = rag.grounding_messages(body.question, matches, turn.prompt_facts() if turn else [])
     retrieved_ids = {m.chunk_id for m in matches}
     usage = Usage()
+    answer: Answer | None = None
     last_error: str | None = None
 
     # Stage 3: one retry keeps the logic legible while still protecting callers.
@@ -232,32 +416,39 @@ def ask(body: AskRequest) -> AskResponse:
             # First attempt with force_bad uses the unsafe path; retry uses structured output.
             use_bad_path = body.force_bad and attempt == 0
             if use_bad_path:
-                answer = call_model_unsafe(messages, model, usage)
+                reply = call_model_unsafe(messages, model, usage)
             else:
-                answer = call_model_structured(messages, model, usage)
+                reply = call_model_structured(messages, model, usage)
 
-            answer = enforce_grounding(answer, retrieved_ids)
-
-            latency_ms = int((time.perf_counter() - start) * 1000)
-            cost_usd = compute_cost_usd(model, usage.prompt, usage.completion) + embedding_cost
-
-            return AskResponse(
-                answer=answer,
-                tokens_used=usage.total,
-                model=model,
-                latency_ms=latency_ms,
-                cost_usd=round(cost_usd, 8),
-                retrieved=retrieved,
-                embedding_tokens=embedding_tokens,
-            )
+            answer = enforce_grounding(reply, retrieved_ids)
+            break
         except (ValidationError, ValueError) as exc:
             last_error = str(exc)
-            continue
 
-    # Clean failure — never leak a half-parsed response to the client.
-    raise HTTPException(
-        status_code=502,
-        detail=f"Model response failed validation after retry: {last_error}",
+    # Clean failure — never leak a half-parsed response to the client. Nothing is remembered.
+    if answer is None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Model response failed validation after retry: {last_error}",
+        )
+
+    # Week 4 — the write gate runs only after a good answer, outside the retry's except clause.
+    memory, extraction = finish_memory(turn, body.question)
+    latency_ms = int((time.perf_counter() - start) * 1000)
+    cost_usd = (
+        compute_cost_usd(model, usage.prompt, usage.completion)
+        + embedding_cost
+        + extraction_cost_usd(extraction)
+    )
+    return AskResponse(
+        answer=answer,
+        tokens_used=usage.total + extraction.total,
+        model=model,
+        latency_ms=latency_ms,
+        cost_usd=round(cost_usd, 8),
+        retrieved=retrieved,
+        embedding_tokens=embedding_tokens,
+        memory=memory,
     )
 
 
@@ -367,19 +558,35 @@ def debug_retrieve(
 
 
 class HealthResponse(BaseModel):
-    """Whether Pinecone answered, and how many vectors this service's namespace holds."""
+    """Whether Pinecone answered, how many vectors this service's namespace holds, and (Week 4)
+    whether the memory store answered."""
 
     status: str  # "ok" or "error"
     index: str
     namespace: str
     vector_count: int | None = None
     error: str | None = None
+    memory_store: str  # Week 4 — "ok" or "down"; it never changes the status code
+
+
+def memory_store_status() -> str:
+    """Week 4 — "ok" if Postgres answers a quick SELECT 1, else "down" (logged, never raised)."""
+
+    try:
+        memory_store.ping()
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        memory_gate.log_event("memory_store_down", error=error_kind(exc))
+        return "down"
+    return "ok"
 
 
 @app.get("/health", response_model_exclude_none=True)
 def health(response: Response) -> HealthResponse:
-    """A real Pinecone round trip, so a missing key or index shows up here first, as a 503."""
+    """A real Pinecone round trip, so a missing key or index shows up here first, as a 503.
+    Week 4: the memory store's status goes in the body only, so a database blip doesn't mark
+    the whole service unhealthy."""
 
+    memory = memory_store_status()
     try:
         count = rag.namespace_vector_count()
     # Any failure means "not ready": report its kind, never its details.
@@ -387,11 +594,78 @@ def health(response: Response) -> HealthResponse:
         response.status_code = 503
         reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
         return HealthResponse(
-            status="error", index=rag.INDEX_NAME, namespace=rag.NAMESPACE, error=reason
+            status="error",
+            index=rag.INDEX_NAME,
+            namespace=rag.NAMESPACE,
+            error=reason,
+            memory_store=memory,
         )
     return HealthResponse(
-        status="ok", index=rag.INDEX_NAME, namespace=rag.NAMESPACE, vector_count=count
+        status="ok",
+        index=rag.INDEX_NAME,
+        namespace=rag.NAMESPACE,
+        vector_count=count,
+        memory_store=memory,
     )
+
+
+# Week 4 — the memory store over HTTP: what is stored for one user, and forgetting it.
+MEMORY_DOWN_DETAIL = "memory store is unavailable"
+UserIdQuery = Annotated[str, Query(pattern=memory_store.ID_PATTERN)]
+KeyQuery = Annotated[str | None, Query(pattern=memory_store.KEY_PATTERN)]
+
+
+class StoredFact(BaseModel):
+    """One stored fact, with where it came from and when it was last written."""
+
+    key: str
+    value: str
+    source: str
+    session_id: str
+    reason: str
+    updated_at: datetime
+
+
+class MemoryListResponse(BaseModel):
+    """Every fact stored for one user, sorted by key."""
+
+    user_id: str
+    facts: list[StoredFact]
+
+
+class ForgetResponse(BaseModel):
+    """How many facts a DELETE removed: one key's, or all of the user's when key is null."""
+
+    user_id: str
+    key: str | None
+    forgotten: int
+
+
+@app.get("/memory")
+def read_memory(user_id: UserIdQuery) -> MemoryListResponse:
+    """Every fact stored for one user, with its source, session and last update."""
+
+    try:
+        facts = memory_store.get_memory(user_id)
+    except memory_store.StoreUnavailable as exc:
+        memory_gate.log_event("memory_read_failed", user_id=user_id, error=error_kind(exc))
+        raise HTTPException(status_code=503, detail=MEMORY_DOWN_DETAIL) from None
+    return MemoryListResponse(
+        user_id=user_id,
+        facts=[StoredFact.model_validate(fact, from_attributes=True) for fact in facts],
+    )
+
+
+@app.delete("/memory")
+def forget_memory(user_id: UserIdQuery, key: KeyQuery = None) -> ForgetResponse:
+    """Forget one key, or every fact of the user when no key is given."""
+
+    try:
+        forgotten = memory_store.forget(user_id, key)
+    except memory_store.StoreUnavailable as exc:
+        memory_gate.log_event("memory_forget_failed", user_id=user_id, error=error_kind(exc))
+        raise HTTPException(status_code=503, detail=MEMORY_DOWN_DETAIL) from None
+    return ForgetResponse(user_id=user_id, key=key, forgotten=forgotten)
 
 
 # Week 3 — the agent: the same retrieval, but the model decides what to search and when to stop.
