@@ -3,5 +3,6 @@ google-adk==2.14.1
 httpx
 openai>=3,<4
 pinecone>=10,<11
+psycopg[binary]==3.3.9
 python-dotenv
 streamlit
