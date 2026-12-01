@@ -261,11 +261,68 @@ curl -s -X POST http://127.0.0.1:8000/agent \
 | What is the WB-9 payload limit, and how much does it cost? | 4: the cost reworded twice | 4 | 25 kg [doc4_product#1]; says the documents don't give the cost |
 | What is the parental leave policy? | 4, all misses | 5 | The exact refusal |
 
+## Week 4 — Memory
+
+**The job:** `/ask` remembers a few lasting facts about each user, such as how they like their answers and what their role is, so a new session can use them without the user saying them again.
+
+### Memory
+
+**What I keep:** up to three facts per user, one per allowlisted key: `answer_style` (e.g. "short bullet points"), `role` ("field engineer, Support") and `office` ("Austin"). Never questions, answers, document text, names or email addresses. **When I write:** after every good `/ask` answer that has a `user_id`, refusals included, a second gpt-4o-mini call proposes up to 3 facts from the user's message and their current memory, and nothing else. Code keeps a fact only if its key is allowlisted, its evidence is quoted from the user's own words, its value is one short line with no URL, email address or question, and nothing in it reads like an instruction. **Where it lives:** Postgres, in a `memory_facts` table with one row per user and key, plus its source, session, reason and last update: a local Postgres in development and a Render Postgres for the live URL. **How I get it back:** before answering, `/ask` puts the user's facts near the top of the system prompt, for tone, format and emphasis only. Policy facts still come only from cited chunks, and no chat history is sent, so a new session or a restarted server knows only what the store holds. **When I forget:** `DELETE /memory` removes one fact or all of a user's facts (the page has a Forget button for each fact), and writing a key again replaces its old value. There's no automatic decay yet. **The limit:** `user_id` comes from the client and there's no login, so anyone who sends another person's `user_id` can read, change or wipe that person's facts. That's why only low-stakes preferences are kept.
+
+### Endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /ask` | Takes optional `user_id` and `session_id` (3 to 40 characters of a-z, 0-9 and -). The server makes a `session_id` when there's none. With a `user_id`, the response adds `memory`: the facts used, each proposed write with its decision and reason, and the store's status. The extraction call counts in `tokens_used` and `cost_usd`. Without a `user_id`, nothing changes. |
+| `GET /memory?user_id=…` | The user's facts, with `source`, `session_id`, `reason` and `updated_at`. |
+| `DELETE /memory?user_id=…&key=…` | Forgets one key, or every fact of the user when `key` is left out. |
+| `GET /health` | Adds `memory_store`, `ok` or `down`. It never changes the status code. |
+
+If the store is down, `/ask` still answers, without memory, and says so in `memory.note`. The `/memory` endpoints return a 503. The live store is a free Render Postgres, and free databases expire 30 days after they're created.
+
+### Run it
+
+```bash
+# .env also needs DATABASE_URL, pointing at a local Postgres database
+python test_memory_store.py       # store tests on local Postgres; they skip without it
+python test_memory_gate.py        # write-gate tests, no model calls
+python test_memory_api.py         # /ask, /memory and /health wiring tests, no model calls
+python memory_restart_check.py    # one process writes a fact, a new process reads it back
+uvicorn main:app --host 127.0.0.1 --port 8000
+streamlit run memory_page.py      # chat as a user, start new sessions, forget facts
+```
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "I like short answers in bullet points. How many remote days are allowed?", "user_id": "demo-user"}'
+
+curl -s "http://127.0.0.1:8000/memory?user_id=demo-user"
+
+curl -s -X DELETE "http://127.0.0.1:8000/memory?user_id=demo-user&key=answer_style"
+```
+
+### Proof runs
+
+Session A asked "I'm a field engineer on the Support team and I like short answers in bullet points. How many days a week can I work remotely?". Session B, in a new session after the break, asked "How does mileage reimbursement work?", which repeats nothing.
+
+| Where | Session A, `demo-user` | Break | Session B, `demo-user` | Same question, `other-user` |
+|---|---|---|---|---|
+| Local, 2026-11-30 | `role` and `answer_style` saved | uvicorn restarted | 3 short bullets, both facts used | One paragraph, no facts, empty store |
+| Live, 2026-12-01 | Both facts saved in Render Postgres | Manual redeploy | 4 short bullets, both facts used | One paragraph, no facts, empty store |
+
+A turn with memory costs about $0.0003: the answer and one extraction call, both on gpt-4o-mini.
+
+### What broke along the way
+
+- **The live service still ran Week 2.** Render's branch hadn't been switched to this one. `/health` looked fine, but `/openapi.json` showed the live routes, and `/memory` wasn't among them.
+- **`/ask` failed while `/health` stayed green.** The OpenAI key on Render needed updating, and `/health` checks only Pinecone and Postgres, so the problem showed up only as a bare 500 from `/ask`. `GET /debug/retrieve` is now the first live check after a deploy, because it makes just one embedding call.
+
 ## Project layout
 
 ```
 week-1/
-├── main.py              # Full system (stages 1–5 combined), RAG in Week 2, POST /agent in Week 3
+├── main.py              # Full system (stages 1–5 combined), RAG in Week 2, POST /agent in Week 3, memory in Week 4
 ├── rag.py               # Week 2: chunking, embeddings, Pinecone, grounding prompt and checks
 ├── create_index.py      # Week 2: one-time Pinecone index setup
 ├── ingest_folder.py     # Week 2: POST every .txt file in a folder to /ingest
@@ -281,6 +338,13 @@ week-1/
 ├── agent_page.py        # Week 3: Streamlit page for POST /agent
 ├── check_gemini.py      # Week 3: one tiny Gemini call to check the key and model
 ├── test_agent.py        # Week 3: agent tests, no model calls
+├── memory_store.py      # Week 4: per-user facts in Postgres (get_memory, remember, forget)
+├── memory_gate.py       # Week 4: the write gate: extraction call, rules and decision logs
+├── memory_page.py       # Week 4: Streamlit page that demos memory across sessions
+├── memory_restart_check.py  # Week 4: a fact written by one process, read back by the next
+├── test_memory_store.py # Week 4: store tests on local Postgres
+├── test_memory_gate.py  # Week 4: write-gate tests, no model calls
+├── test_memory_api.py   # Week 4: /ask, /memory and /health wiring tests, no model calls
 ├── serve_stage1.py … serve_stage5.py
 ├── demo_page.py         # Streamlit test UI
 ├── test_all_stages.py   # Automated stage smoke tests
